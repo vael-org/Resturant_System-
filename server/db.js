@@ -230,11 +230,27 @@ export function addDays(ymd, n) {
   return d.toISOString().slice(0, 10);
 }
 
+// ---------- first-run setup ----------
+// A fresh install starts with these; the owner must replace both before the app can be used.
+export const DEFAULT_OWNER_PASSWORD = 'admin123';
+export const DEFAULT_KITCHEN_PIN = '1234';
+let setupPending = null;
+
+/** Recomputes whether either secret is still the default (scrypt is slow, so the answer is cached). */
+export function refreshSetupState() {
+  setupPending = verifySecret(DEFAULT_OWNER_PASSWORD, getSetting('owner_password'))
+    || verifySecret(DEFAULT_KITCHEN_PIN, getSetting('kitchen_pin'));
+  return setupPending;
+}
+export function setupRequired() {
+  return setupPending ?? refreshSetupState();
+}
+
 // ---------- seed ----------
 function seed() {
   const hasTables = db.prepare('SELECT COUNT(*) AS c FROM tables').get().c;
-  if (!getStmt.get('owner_password')) setSetting('owner_password', hashSecret('admin123'));
-  if (!getStmt.get('kitchen_pin')) setSetting('kitchen_pin', hashSecret('1234'));
+  if (!getStmt.get('owner_password')) setSetting('owner_password', hashSecret(DEFAULT_OWNER_PASSWORD));
+  if (!getStmt.get('kitchen_pin')) setSetting('kitchen_pin', hashSecret(DEFAULT_KITCHEN_PIN));
   if (hasTables) return;
 
   const insTable = db.prepare('INSERT INTO tables(table_number, token) VALUES(?, ?)');

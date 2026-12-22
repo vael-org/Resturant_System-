@@ -9,7 +9,7 @@ function read(k) { try { return localStorage.getItem(k); } catch { return null; 
 // ---------- login ----------
 let pin = '';
 function renderPin() {
-  $('pin-dots').innerHTML = Array.from({ length: Math.max(4, pin.length) }, (_, i) => `<span class="${i < pin.length ? 'on' : ''}"></span>`).join('');
+  $('pin-dots').innerHTML = Array.from({ length: Math.max(6, pin.length) }, (_, i) => `<span class="${i < pin.length ? 'on' : ''}"></span>`).join('');
 }
 function showLogin() {
   state.socket?.disconnect();
@@ -232,6 +232,7 @@ function start() {
   socket.on('notifications:changed', () => loadNotifications().catch(() => {}));
   socket.on('day:changed', () => loadOrders().catch(() => {}));
   socket.on('session:expired', () => { toast('Please log in again', 'error'); showLogin(); });
+  socket.on('setup:required', () => { toast('The owner must finish the first-time setup first.', 'error'); showLogin(); });
 }
 
 App.onUnauthorized = showLogin;

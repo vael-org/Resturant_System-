@@ -17,8 +17,15 @@ function showLogin() {
   App.authToken = null;
   store(TOKEN_KEY, null);
   $('screen').classList.add('hidden');
+  $('setup').classList.add('hidden');
   $('login').classList.remove('hidden');
   setTimeout(() => $('pw').focus(), 50);
+}
+function showSetup() {
+  $('screen').classList.add('hidden');
+  $('login').classList.add('hidden');
+  $('setup').classList.remove('hidden');
+  setTimeout(() => $('setup-pw').focus(), 50);
 }
 $('login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -28,8 +35,34 @@ $('login-form').addEventListener('submit', async (e) => {
     App.authToken = r.token;
     store(TOKEN_KEY, r.token);
     $('pw').value = '';
-    start();
+    if (r.setup_required) showSetup(); else start();
   } catch (err) { toast(err.message, 'error'); }
+});
+$('setup-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = Object.fromEntries(new FormData(e.target));
+  if (f.password !== f.password2) {
+    toast('The two passwords are different', 'error');
+    e.target.password2.focus();
+    e.target.password2.select();
+    return;
+  }
+  const btn = e.target.querySelector('[type=submit]');
+  btn.disabled = true;
+  try {
+    await api('/api/owner/setup', { method: 'POST', body: { password: f.password, pin: f.pin } });
+    e.target.reset();
+    toast('Saved. Use the new PIN on the kitchen display.', 'ok');
+    $('setup').classList.add('hidden');
+    start();
+  } catch (err) {
+    if (err.status === 409) { $('setup').classList.add('hidden'); start(); return; } // done in another tab
+    toast(err.message, 'error');
+  } finally { btn.disabled = false; }
+});
+$('setup-signout').addEventListener('click', async () => {
+  await api('/api/auth/logout', { method: 'POST', body: {} }).catch(() => {});
+  showLogin();
 });
 
 // ---------- navigation ----------
@@ -532,13 +565,13 @@ async function renderSettings() {
           <h3>Owner password</h3>
           <div class="grid-2">
             <label class="field"><span>Current password</span><input type="password" name="current" required autocomplete="current-password"></label>
-            <label class="field"><span>New password</span><input type="password" name="next" required minlength="6" autocomplete="new-password" placeholder="At least 6 characters"></label>
+            <label class="field"><span>New password</span><input type="password" name="next" required minlength="8" autocomplete="new-password" placeholder="At least 8 characters"></label>
           </div>
           <div class="row" style="justify-content:flex-end"><button class="btn" type="submit">Update password</button></div>
         </form>
         <form class="card stack" id="pin-form">
           <h3>Kitchen PIN</h3>
-          <label class="field"><span>New PIN</span><input type="password" name="pin" inputmode="numeric" pattern="\\d{4,8}" required placeholder="4–8 digits"></label>
+          <label class="field"><span>New PIN</span><input type="password" name="pin" inputmode="numeric" pattern="\\d{6,8}" required placeholder="6–8 digits"></label>
           <div class="row" style="justify-content:flex-end"><button class="btn" type="submit">Update PIN</button></div>
         </form>
       </div>`)}
@@ -718,6 +751,7 @@ function start() {
   socket.on('notifications:changed', () => loadNotifications().catch(() => {}));
   socket.on('day:changed', () => loadSettings().then(() => { state.filters = null; refresh(); }));
   socket.on('session:expired', showLogin);
+  socket.on('setup:required', showSetup);
 }
 
 App.onUnauthorized = showLogin;
@@ -725,5 +759,7 @@ App.onUnauthorized = showLogin;
   await loadSettings().catch(() => {});
   App.authToken = read(TOKEN_KEY);
   const me = App.authToken ? await api('/api/auth/me').catch(() => ({})) : {};
-  if (me.role === 'owner') start(); else showLogin();
+  if (me.role === 'owner' && me.setup_required) showSetup();
+  else if (me.role === 'owner') start();
+  else showLogin();
 })();

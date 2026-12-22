@@ -11,6 +11,7 @@ import QRCode from 'qrcode';
 import {
   db, tx, nowIso, randomToken, round2, hashSecret, verifySecret,
   getSetting, setSetting, allSettings, businessDate, localHour, addDays, UPLOAD_DIR,
+  setupRequired, refreshSetupState, DEFAULT_OWNER_PASSWORD,
 } from './db.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -76,14 +77,22 @@ function bearer(req) {
   const h = req.get('authorization') || '';
   return h.startsWith('Bearer ') ? h.slice(7) : null;
 }
-const requireRole = (...roles) => (req, res, next) => {
+const requireRole = (roles, { duringSetup = false } = {}) => (req, res, next) => {
   const role = sessionRole(bearer(req));
   if (!role || !roles.includes(role)) return res.status(401).json({ error: 'Please log in' });
+  if (!duringSetup && setupRequired()) {
+    return res.status(403).json({ error: 'The owner must finish the first-time setup first.', code: 'setup_required' });
+  }
   req.role = role;
   next();
 };
-const staff = requireRole('kitchen', 'owner');
-const owner = requireRole('owner');
+const staff = requireRole(['kitchen', 'owner']);
+const owner = requireRole(['owner']);
+const ownerDuringSetup = requireRole(['owner'], { duringSetup: true });
+
+const PIN_RULE = /^\d{6,8}$/;
+const PIN_RULE_TEXT = 'PIN must be 6–8 digits';
+const PASSWORD_MIN = 8;
 
 // ---------- rate limits (in memory; one server process) ----------
 // Behind a reverse proxy, TRUST_PROXY (e.g. "loopback") makes req.ip the real client address.
@@ -150,6 +159,9 @@ function login(role, secretKey) {
     const key = `${role}:${req.ip}`;
     if (loginPerRole.locked(role)) throw new HttpError(429, 'Too many wrong attempts. Logins are paused for a few minutes.');
     if (loginPerAddress.locked(key)) throw new HttpError(429, 'Too many attempts. Try again in a minute.');
+    if (role === 'kitchen' && setupRequired()) {
+      throw new HttpError(403, 'The owner must finish the first-time setup (new password and kitchen PIN) before the kitchen can sign in.');
+    }
     const secret = req.body?.secret ?? '';
     if (!verifySecret(secret, getSetting(secretKey))) {
       loginPerAddress.fail(key);
@@ -159,7 +171,7 @@ function login(role, secretKey) {
     loginPerAddress.reset(key);
     const token = randomToken(24);
     db.prepare('INSERT INTO sessions(token, role, created_at, last_seen_at) VALUES(?, ?, ?, ?)').run(token, role, nowIso(), nowIso());
-    return { token, role };
+    return role === 'owner' ? { token, role, setup_required: setupRequired() } : { token, role };
   });
 }
 app.post('/api/auth/kitchen', login('kitchen', 'kitchen_pin'));
@@ -168,7 +180,26 @@ app.post('/api/auth/logout', wrap((req) => {
   db.prepare('DELETE FROM sessions WHERE token = ?').run(bearer(req) || '');
   return { ok: true };
 }));
-app.get('/api/auth/me', wrap((req) => ({ role: sessionRole(bearer(req)) })));
+app.get('/api/auth/me', wrap((req) => {
+  const role = sessionRole(bearer(req));
+  return role === 'owner' ? { role, setup_required: setupRequired() } : { role };
+}));
+
+// First-run setup: replaces the default owner password and kitchen PIN in one step.
+app.post('/api/owner/setup', ownerDuringSetup, wrap((req) => {
+  if (!setupRequired()) throw new HttpError(409, 'Setup is already done. Change the password or PIN in Settings.');
+  const password = String(req.body?.password ?? '');
+  const pin = String(req.body?.pin ?? '');
+  if (password.length < PASSWORD_MIN) throw new HttpError(400, `Password must be at least ${PASSWORD_MIN} characters`);
+  if (password === DEFAULT_OWNER_PASSWORD) throw new HttpError(400, 'Choose a password other than the default');
+  if (!PIN_RULE.test(pin)) throw new HttpError(400, PIN_RULE_TEXT);
+  setSetting('owner_password', hashSecret(password));
+  setSetting('kitchen_pin', hashSecret(pin));
+  refreshSetupState();
+  db.prepare("DELETE FROM sessions WHERE NOT (role = 'owner' AND token = ?)").run(bearer(req));
+  io.to('kitchen').emit('session:expired');
+  return { ok: true };
+}));
 
 // ---------- domain helpers ----------
 const getTableById = (id) => db.prepare('SELECT * FROM tables WHERE id = ?').get(id);
@@ -801,16 +832,20 @@ app.put('/api/owner/settings', owner, wrap((req) => {
 app.post('/api/owner/password', owner, wrap((req) => {
   const { current, next: nextPw } = req.body || {};
   if (!verifySecret(current || '', getSetting('owner_password'))) throw new HttpError(400, 'Current password is wrong');
-  if (!nextPw || String(nextPw).length < 6) throw new HttpError(400, 'New password must be at least 6 characters');
+  if (!nextPw || String(nextPw).length < PASSWORD_MIN) throw new HttpError(400, `New password must be at least ${PASSWORD_MIN} characters`);
+  // The default would put the app back into first-time setup, which anyone knowing the default could then run.
+  if (String(nextPw) === DEFAULT_OWNER_PASSWORD) throw new HttpError(400, 'Choose a password other than the default');
   setSetting('owner_password', hashSecret(nextPw));
+  refreshSetupState();
   db.prepare("DELETE FROM sessions WHERE role = 'owner' AND token != ?").run(bearer(req));
   return { ok: true };
 }));
 
 app.post('/api/owner/kitchen-pin', owner, wrap((req) => {
   const pin = String(req.body?.pin || '');
-  if (!/^\d{4,8}$/.test(pin)) throw new HttpError(400, 'PIN must be 4–8 digits');
+  if (!PIN_RULE.test(pin)) throw new HttpError(400, PIN_RULE_TEXT);
   setSetting('kitchen_pin', hashSecret(pin));
+  refreshSetupState();
   db.prepare("DELETE FROM sessions WHERE role = 'kitchen'").run();
   io.to('kitchen').emit('session:expired');
   return { ok: true };
@@ -886,6 +921,11 @@ io.on('connection', (socket) => {
     socket.emit('session:expired');
     return socket.disconnect(true);
   }
+  // Same rule as the HTTP routes: no live staff data until the default secrets are replaced.
+  if (setupRequired()) {
+    socket.emit('setup:required');
+    return socket.disconnect(true);
+  }
   socket.join('staff');
   socket.join(role);
 });
@@ -915,9 +955,12 @@ export function start({ port = PORT, quiet = false } = {}) {
       if (!quiet) {
         console.log(`\n  Restaurant QR ordering is running`);
         console.log(`  Local:    http://localhost:${used}`);
-        console.log(`  Network:  ${detectedBaseUrl()}   (use this on phones / tablets on the same Wi-Fi)`);
-        console.log(`  Kitchen:  ${baseUrl()}/kitchen   (default PIN 1234)`);
-        console.log(`  Owner:    ${baseUrl()}/owner     (default password admin123)\n`);
+        if (process.env.HOST) console.log(`  Listening on ${process.env.HOST} only (behind a reverse proxy: use the public address)`);
+        else console.log(`  Network:  ${detectedBaseUrl()}   (use this on phones / tablets on the same Wi-Fi)`);
+        console.log(`  Kitchen:  ${baseUrl()}/kitchen`);
+        console.log(`  Owner:    ${baseUrl()}/owner`);
+        if (setupRequired()) console.log('  First sign-in: open the owner page, sign in with the default password from the README and set a new password and kitchen PIN.');
+        console.log('');
       }
       resolve(used);
     });
