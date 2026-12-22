@@ -50,10 +50,27 @@ const wrap = (fn) => (req, res, next) => {
 };
 
 // ---------- auth ----------
+// A staff session ends after this long without use; use is recorded at most once per TOUCH_MS.
+const SESSION_IDLE_MS = 30 * 86400_000;
+const SESSION_TOUCH_MS = 3600_000;
+
 function sessionRole(token) {
   if (!token) return null;
-  const row = db.prepare('SELECT role FROM sessions WHERE token = ?').get(token);
-  return row ? row.role : null;
+  const row = db.prepare('SELECT role, created_at, last_seen_at FROM sessions WHERE token = ?').get(token);
+  if (!row) return null;
+  const lastUse = new Date(row.last_seen_at || row.created_at).getTime();
+  const now = Date.now();
+  if (!(now - lastUse < SESSION_IDLE_MS)) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
+  if (now - lastUse >= SESSION_TOUCH_MS) db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token = ?').run(nowIso(), token);
+  return row.role;
+}
+
+export function purgeExpiredSessions() {
+  const cutoff = new Date(Date.now() - SESSION_IDLE_MS).toISOString();
+  db.prepare('DELETE FROM sessions WHERE COALESCE(last_seen_at, created_at) < ?').run(cutoff);
 }
 function bearer(req) {
   const h = req.get('authorization') || '';
@@ -141,7 +158,7 @@ function login(role, secretKey) {
     }
     loginPerAddress.reset(key);
     const token = randomToken(24);
-    db.prepare('INSERT INTO sessions(token, role, created_at) VALUES(?, ?, ?)').run(token, role, nowIso());
+    db.prepare('INSERT INTO sessions(token, role, created_at, last_seen_at) VALUES(?, ?, ?, ?)').run(token, role, nowIso(), nowIso());
     return { token, role };
   });
 }
@@ -889,6 +906,8 @@ function dayTick() {
 /** Starts listening. Returns the port actually used (port 0 picks a free one, for tests). */
 export function start({ port = PORT, quiet = false } = {}) {
   timers.push(setInterval(dayTick, 30_000));
+  purgeExpiredSessions();
+  timers.push(setInterval(purgeExpiredSessions, 3600_000));
   return new Promise((resolve) => {
     // HOST=127.0.0.1 when a reverse proxy on the same machine is the only way in; default: all interfaces (LAN).
     server.listen(port, process.env.HOST || undefined, () => {
