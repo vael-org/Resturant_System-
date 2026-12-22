@@ -803,7 +803,8 @@ io.on('connection', (socket) => {
 
 // Notify clients when the business day rolls over so "today" views refresh.
 let lastDate = businessDate();
-setInterval(() => {
+const timers = [];
+function dayTick() {
   const d = businessDate();
   if (d !== lastDate) {
     lastDate = d;
@@ -811,12 +812,37 @@ setInterval(() => {
     io.emit('day:changed');
     io.emit('menu:changed');
   }
-}, 30_000);
+}
 
-server.listen(PORT, () => {
-  console.log(`\n  Restaurant QR ordering is running`);
-  console.log(`  Local:    http://localhost:${PORT}`);
-  console.log(`  Network:  ${detectedBaseUrl()}   (use this on phones / tablets on the same Wi-Fi)`);
-  console.log(`  Kitchen:  ${baseUrl()}/kitchen   (default PIN 1234)`);
-  console.log(`  Owner:    ${baseUrl()}/owner     (default password admin123)\n`);
-});
+/** Starts listening. Returns the port actually used (port 0 picks a free one, for tests). */
+export function start({ port = PORT, quiet = false } = {}) {
+  timers.push(setInterval(dayTick, 30_000));
+  return new Promise((resolve) => {
+    server.listen(port, () => {
+      const used = server.address().port;
+      if (!quiet) {
+        console.log(`\n  Restaurant QR ordering is running`);
+        console.log(`  Local:    http://localhost:${used}`);
+        console.log(`  Network:  ${detectedBaseUrl()}   (use this on phones / tablets on the same Wi-Fi)`);
+        console.log(`  Kitchen:  ${baseUrl()}/kitchen   (default PIN 1234)`);
+        console.log(`  Owner:    ${baseUrl()}/owner     (default password admin123)\n`);
+      }
+      resolve(used);
+    });
+  });
+}
+
+export function stop() {
+  for (const t of timers.splice(0)) clearInterval(t);
+  io.close();
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
+// Start when run as `node server/server.js` (not when imported by tests). Real paths, so a symlinked
+// install folder or a different drive-letter case still counts as "run directly".
+function isEntryFile() {
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch { return false; }
+}
+if (isEntryFile()) start();

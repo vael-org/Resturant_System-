@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node --no-warnings=ExperimentalWarning server/server.js",
     "dev": "node --no-warnings=ExperimentalWarning --watch server/server.js",
+    "test": "node --no-warnings=ExperimentalWarning --test \"test/*.test.js\"",
     "reset": "rm -rf data && echo 'Database removed. It will be re-seeded on next start.'"
   },
   "dependencies": {
