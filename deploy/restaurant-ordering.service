@@ -1,0 +1,26 @@
+[Unit]
+Description=Restaurant QR ordering
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=restaurant
+Group=restaurant
+WorkingDirectory=/opt/restaurant-ordering
+Environment=PORT=3000
+Environment=HOST=127.0.0.1
+Environment=TRUST_PROXY=loopback
+ExecStart=/usr/bin/node --no-warnings=ExperimentalWarning server/server.js
+Restart=on-failure
+RestartSec=5
+
+# Hardening: the app only needs to write its data folder.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/restaurant-ordering/data
+
+[Install]
+WantedBy=multi-user.target
