@@ -13,7 +13,12 @@ fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 export const db = new DatabaseSync(path.join(DATA_DIR, 'restaurant.db'));
 db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
 
-db.exec(`
+// ---------- schema migrations ----------
+// Each entry runs once, in order; PRAGMA user_version records how many have run.
+// Never edit an entry that has shipped: add a new one at the end.
+const MIGRATIONS = [
+  // 1: the original schema. Databases created before versioning already have it; IF NOT EXISTS makes this safe.
+  `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 
 CREATE TABLE IF NOT EXISTS tables (
@@ -111,7 +116,32 @@ CREATE INDEX IF NOT EXISTS idx_orders_date ON orders(business_date);
 CREATE INDEX IF NOT EXISTS idx_orders_visit ON orders(visit_id);
 CREATE INDEX IF NOT EXISTS idx_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_visits_paid ON visits(paid_business_date);
-`);
+`,
+  // 2: staff sessions expire after a period without use.
+  'ALTER TABLE sessions ADD COLUMN last_seen_at TEXT',
+];
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+/** Applies the migrations this database hasn't had yet. Returns how many ran. */
+export function migrate() {
+  const current = db.prepare('PRAGMA user_version').get().user_version;
+  if (current > SCHEMA_VERSION) {
+    throw new Error(`Database schema version ${current} is newer than this app (${SCHEMA_VERSION}). Update the app.`);
+  }
+  for (let v = current; v < SCHEMA_VERSION; v++) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(MIGRATIONS[v]);
+      db.exec(`PRAGMA user_version = ${v + 1}`);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  return SCHEMA_VERSION - current;
+}
+migrate();
 
 // ---------- helpers ----------
 export const nowIso = () => new Date().toISOString();
