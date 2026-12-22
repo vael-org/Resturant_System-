@@ -206,11 +206,17 @@ const getTableById = (id) => db.prepare('SELECT * FROM tables WHERE id = ?').get
 const getOpenVisit = (tableId) =>
   db.prepare("SELECT * FROM visits WHERE table_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1").get(tableId);
 
+/** Constant-time token comparison that never throws (byte lengths can differ from string lengths). */
+function sameToken(given, expected) {
+  const a = Buffer.from(String(given ?? ''));
+  const b = Buffer.from(String(expected ?? ''));
+  return a.length === b.length && b.length > 0 && crypto.timingSafeEqual(a, b);
+}
+
 function customerTable(req) {
   const t = db.prepare('SELECT * FROM tables WHERE table_number = ? AND active = 1').get(Number(req.params.number));
   const given = String(req.query.t || req.body?.t || '');
-  if (!t || given.length !== t.token.length ||
-      !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(t.token))) {
+  if (!t || !sameToken(given, t.token)) {
     throw new HttpError(403, 'This QR code is not valid. Please scan the code on your table again.');
   }
   return t;
@@ -565,6 +571,7 @@ app.delete('/api/owner/meals/:id', owner, wrap((req) => {
 app.post('/api/owner/meals/:id/available', owner, wrap((req) => {
   const id = Number(req.params.id);
   const today = businessDate();
+  if (!db.prepare('SELECT id FROM meals WHERE id = ? AND deleted = 0').get(id)) throw new HttpError(404, 'Meal not found');
   if (req.body?.available) {
     db.prepare('INSERT OR IGNORE INTO menu_days VALUES(?, ?)').run(today, id);
   } else {
@@ -587,9 +594,10 @@ app.post('/api/owner/menu/copy-yesterday', owner, wrap(() => {
 }));
 
 app.post(UPLOAD_PATH, owner, express.json({ limit: '8mb' }), wrap((req) => {
-  const m = /^data:image\/(png|jpe?g|webp|gif|svg\+xml);base64,(.+)$/.exec(req.body?.data || '');
+  // No SVG: it can carry script and is served from this site.
+  const m = /^data:image\/(png|jpe?g|webp|gif);base64,(.+)$/.exec(req.body?.data || '');
   if (!m) throw new HttpError(400, 'Please upload a PNG, JPG, WEBP or GIF image');
-  const ext = { png: 'png', jpg: 'jpg', jpeg: 'jpg', webp: 'webp', gif: 'gif', 'svg+xml': 'svg' }[m[1]];
+  const ext = { png: 'png', jpg: 'jpg', jpeg: 'jpg', webp: 'webp', gif: 'gif' }[m[1]];
   const buf = Buffer.from(m[2], 'base64');
   if (buf.length > 5 * 1024 * 1024) throw new HttpError(400, 'Image too large (max 5 MB)');
   const name = `${Date.now()}-${randomToken(4)}.${ext}`;
@@ -678,12 +686,16 @@ app.post('/api/owner/tables/:id/clear-requests', owner, wrap((req) => {
 }));
 
 // ---------- owner: history & reports ----------
+const MAX_RANGE_DAYS = 366;
 function rangeParams(q) {
   const today = businessDate();
   const re = /^\d{4}-\d{2}-\d{2}$/;
   const from = re.test(q.from || '') ? q.from : addDays(today, -6);
   const to = re.test(q.to || '') ? q.to : today;
-  return { from: from <= to ? from : to, to: from <= to ? to : from, table: Number(q.table) || null };
+  const r = { from: from <= to ? from : to, to: from <= to ? to : from, table: Number(q.table) || null };
+  const days = (new Date(r.to + 'T12:00:00Z') - new Date(r.from + 'T12:00:00Z')) / 86400_000;
+  if (!(days <= MAX_RANGE_DAYS - 1)) throw new HttpError(400, `Please choose at most ${MAX_RANGE_DAYS} days`);
+  return r;
 }
 
 function historyOrders({ from, to, table }) {
@@ -909,7 +921,7 @@ io.on('connection', (socket) => {
   const { role: wanted, token, table, tableToken } = socket.handshake.auth || {};
   if (wanted === 'customer') {
     const t = db.prepare('SELECT * FROM tables WHERE table_number = ? AND active = 1').get(Number(table));
-    if (!t || t.token !== tableToken) { socket.emit('token:revoked'); return socket.disconnect(true); }
+    if (!t || !sameToken(tableToken, t.token)) { socket.emit('token:revoked'); return socket.disconnect(true); }
     socket.join(`table:${t.id}`);
     presence.set(t.id, (presence.get(t.id) || 0) + 1);
     emitTables();
