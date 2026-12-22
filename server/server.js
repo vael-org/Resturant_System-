@@ -11,7 +11,7 @@ import QRCode from 'qrcode';
 import {
   db, tx, nowIso, randomToken, round2, hashSecret, verifySecret,
   getSetting, setSetting, allSettings, businessDate, localHour, addDays, UPLOAD_DIR,
-  setupRequired, refreshSetupState, DEFAULT_OWNER_PASSWORD,
+  setupRequired, refreshSetupState, DEFAULT_OWNER_PASSWORD, runBackup,
 } from './db.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -945,9 +945,13 @@ io.on('connection', (socket) => {
 // Notify clients when the business day rolls over so "today" views refresh.
 let lastDate = businessDate();
 const timers = [];
-function dayTick() {
-  const d = businessDate();
+function backupQuietly(date) {
+  try { runBackup(date); } catch (err) { console.error('Backup failed:', err); }
+}
+export function dayTick(now = new Date()) {
+  const d = businessDate(now);
   if (d !== lastDate) {
+    backupQuietly(lastDate); // the day that just ended
     lastDate = d;
     recomputeDaily(d);
     io.emit('day:changed');
@@ -957,7 +961,7 @@ function dayTick() {
 
 /** Starts listening. Returns the port actually used (port 0 picks a free one, for tests). */
 export function start({ port = PORT, quiet = false } = {}) {
-  timers.push(setInterval(dayTick, 30_000));
+  timers.push(setInterval(() => dayTick(), 30_000));
   purgeExpiredSessions();
   timers.push(setInterval(purgeExpiredSessions, 3600_000));
   return new Promise((resolve) => {

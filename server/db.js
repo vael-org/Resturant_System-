@@ -246,6 +246,26 @@ export function setupRequired() {
   return setupPending ?? refreshSetupState();
 }
 
+// ---------- backups ----------
+// A full, consistent copy of the database (VACUUM INTO works while the app is running).
+// Uploaded photos live in UPLOAD_DIR and are copied by the offsite backup, not here.
+export const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const BACKUPS_KEPT = 14;
+
+/** Writes data/backups/restaurant-<date>.db (replacing one from the same day) and keeps the newest 14. */
+export function runBackup(date = businessDate()) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`Invalid backup date: ${date}`);
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const file = path.join(BACKUP_DIR, `restaurant-${date}.db`);
+  const tmp = `${file}.tmp`;
+  fs.rmSync(tmp, { force: true });
+  db.prepare('VACUUM INTO ?').run(tmp);
+  fs.renameSync(tmp, file);
+  const old = fs.readdirSync(BACKUP_DIR).filter((f) => /^restaurant-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort().slice(0, -BACKUPS_KEPT);
+  for (const f of old) fs.rmSync(path.join(BACKUP_DIR, f), { force: true });
+  return file;
+}
+
 // ---------- seed ----------
 function seed() {
   const hasTables = db.prepare('SELECT COUNT(*) AS c FROM tables').get().c;
