@@ -341,13 +341,16 @@ app.get('/api/staff/orders', staff, wrap((req) => {
   if (req.query.scope === 'completed') {
     return ordersWithItems("o.status = 'finished' AND o.business_date = ?", [businessDate()]).reverse();
   }
-  return ordersWithItems("o.status IN ('pending', 'cooking')", []);
+  return ordersWithItems("o.status IN ('pending', 'cooking') AND o.payment_status = 'unpaid'", []);
 }));
+
+const PAID_LOCKED = 'This order is paid and closed. It can no longer be changed.';
 
 app.post('/api/staff/orders/:id/status', staff, wrap((req) => {
   const { status } = req.body || {};
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(Number(req.params.id));
   if (!o) throw new HttpError(404, 'Order not found');
+  if (o.payment_status === 'paid') throw new HttpError(409, PAID_LOCKED);
   const allowed = { pending: ['cooking'], cooking: ['finished', 'pending'], finished: ['cooking'] };
   if (!allowed[o.status]?.includes(status)) throw new HttpError(409, `Cannot change order from ${o.status} to ${status}`);
   const col = status === 'cooking' ? ', started_at = COALESCE(started_at, ?), finished_at = NULL' : status === 'finished' ? ', finished_at = ?' : ', started_at = NULL, finished_at = ?';
@@ -524,6 +527,7 @@ app.post('/api/owner/orders/:id/cancel', owner, wrap((req) => {
   if (!reason) throw new HttpError(400, 'Please give a reason');
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(Number(req.params.id));
   if (!o) throw new HttpError(404, 'Order not found');
+  if (o.payment_status === 'paid') throw new HttpError(409, PAID_LOCKED);
   if (o.status !== 'pending') throw new HttpError(409, 'Only orders that have not started cooking can be cancelled');
   db.prepare("UPDATE orders SET status = 'cancelled', cancel_reason = ? WHERE id = ?").run(reason, o.id);
   recomputeDaily(o.business_date);
@@ -534,9 +538,10 @@ app.post('/api/owner/orders/:id/cancel', owner, wrap((req) => {
 app.post('/api/owner/order-items/:id/cancel', owner, wrap((req) => {
   const reason = String(req.body?.reason || '').trim();
   if (!reason) throw new HttpError(400, 'Please give a reason');
-  const it = db.prepare('SELECT oi.*, o.status AS order_status, o.table_id, o.business_date FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE oi.id = ?')
+  const it = db.prepare('SELECT oi.*, o.status AS order_status, o.payment_status, o.table_id, o.business_date FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE oi.id = ?')
     .get(Number(req.params.id));
   if (!it) throw new HttpError(404, 'Item not found');
+  if (it.payment_status === 'paid') throw new HttpError(409, PAID_LOCKED);
   if (it.order_status !== 'pending') throw new HttpError(409, 'Only items that have not started cooking can be cancelled');
   tx(() => {
     db.prepare('UPDATE order_items SET cancelled = 1, cancel_reason = ? WHERE id = ?').run(reason, it.id);

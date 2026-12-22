@@ -106,7 +106,9 @@ function renderCompleted() {
           <span class="badge finished"><span class="dot"></span>Done in ${Math.max(1, Math.round((new Date(o.finished_at) - new Date(o.created_at)) / 60000))} min</span></div>
       </div>
       ${itemsHtml(o)}
-      <div class="k-actions"><button class="btn sm" data-status="cooking" data-id="${o.id}">${icon('undo', 15)}Reopen</button></div>
+      ${o.payment_status === 'paid'
+        ? '<div class="k-actions"><span class="badge finished">Paid</span></div>'
+        : `<div class="k-actions"><button class="btn sm" data-status="cooking" data-id="${o.id}">${icon('undo', 15)}Reopen</button></div>`}
     </div>`).join('')}</div>`;
 }
 

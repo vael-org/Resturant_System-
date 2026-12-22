@@ -52,7 +52,7 @@ const payBadge = (o) => o.status === 'cancelled' ? ''
 
 // ---------- overview ----------
 function orderBlock(o, { actions = true } = {}) {
-  const editable = actions && o.status === 'pending';
+  const editable = actions && o.status === 'pending' && o.payment_status !== 'paid';
   return `
     <div class="o-order">
       <div class="row wrap">
