@@ -672,7 +672,12 @@ app.get('/api/owner/export.csv', owner, (req, res, next) => {
   try {
     const r = rangeParams(req.query);
     const orders = historyOrders(r);
-    const esc = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const esc = (v) => {
+      let s = String(v ?? '');
+      // Text that starts like a formula would run in Excel; a leading apostrophe keeps it as text.
+      if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
     const tz = getSetting('timezone');
     const time = (iso) => new Date(iso).toLocaleString('en-GB', { timeZone: tz });
     const rows = [['Date', 'Order ID', 'Table', 'Order time', 'Order status', 'Payment status', 'Payment method', 'Item', 'Quantity', 'Unit price', 'Line total', 'Note', 'Item cancelled', 'Cancel reason']];
