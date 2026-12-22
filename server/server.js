@@ -21,7 +21,11 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 
-app.use(express.json({ limit: '8mb' }));
+// Only photo uploads need a large body; everything else is small JSON.
+// The upload route reads its large body itself, after the owner check, so strangers can't make the server read 8 MB.
+const UPLOAD_PATH = '/api/owner/upload';
+const smallJson = express.json({ limit: '64kb' });
+app.use((req, res, next) => (req.path === UPLOAD_PATH ? next() : smallJson(req, res, next)));
 app.use(express.static(PUBLIC_DIR, { index: false }));
 app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d' }));
 
@@ -64,30 +68,78 @@ const requireRole = (...roles) => (req, res, next) => {
 const staff = requireRole('kitchen', 'owner');
 const owner = requireRole('owner');
 
-// Basic brute-force protection for PIN / password logins.
-const loginAttempts = new Map();
-function checkRateLimit(ip) {
-  const now = Date.now();
-  const rec = loginAttempts.get(ip) || { count: 0, until: 0, first: now };
-  if (rec.until > now) throw new HttpError(429, 'Too many attempts. Try again in a minute.');
-  if (now - rec.first > 60_000) { rec.count = 0; rec.first = now; }
-  return rec;
+// ---------- rate limits (in memory; one server process) ----------
+// Behind a reverse proxy, TRUST_PROXY (e.g. "loopback") makes req.ip the real client address.
+// Express itself refuses these trust-everyone values at start; this check only makes the error message clear.
+// (A hop count is accepted, but must equal the number of proxies in front exactly: see deploy/README.md.)
+const trustProxy = process.env.TRUST_PROXY;
+if (trustProxy && /(^|,)\s*(true|0\.0\.0\.0\/0|::\/0)\s*(,|$)/i.test(trustProxy)) {
+  throw new Error(`TRUST_PROXY=${trustProxy} would trust every address. Use "loopback" or the proxy's own address.`);
 }
-function failLogin(ip, rec) {
-  rec.count += 1;
-  if (rec.count >= 8) { rec.until = Date.now() + 60_000; rec.count = 0; }
-  loginAttempts.set(ip, rec);
+app.set('trust proxy', !trustProxy ? false : /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy);
+
+/** Fixed-window counter: at most `max` hits per key per window. */
+function windowLimit({ max, windowMs }) {
+  const hits = new Map();
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of hits) if (now - v.start >= windowMs) hits.delete(k);
+  }, 60_000);
+  sweep.unref();
+  const current = (key) => {
+    const now = Date.now();
+    let rec = hits.get(key);
+    if (!rec || now - rec.start >= windowMs) { rec = { count: 0, start: now }; hits.set(key, rec); }
+    return rec;
+  };
+  return {
+    full: (key) => current(key).count >= max,
+    hit: (key) => { current(key).count += 1; },
+  };
 }
+
+/** Failure counter: `max` failures within the window lock the key for `lockMs`. */
+function failureLock({ max, windowMs, lockMs }) {
+  const recs = new Map();
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of recs) if (v.until <= now && now - v.first >= windowMs) recs.delete(k);
+  }, 60_000);
+  sweep.unref();
+  return {
+    locked: (key) => (recs.get(key)?.until || 0) > Date.now(),
+    fail(key) {
+      const now = Date.now();
+      let rec = recs.get(key);
+      if (!rec || now - rec.first >= windowMs) { rec = { count: 0, first: now, until: 0 }; recs.set(key, rec); }
+      rec.count += 1;
+      if (rec.count >= max) { rec.until = now + lockMs; rec.count = 0; rec.first = now; }
+    },
+    reset: (key) => recs.delete(key),
+  };
+}
+
+// Customers in one restaurant usually share one public address, so the table is the main key.
+const orderPerTable = windowLimit({ max: 10, windowMs: 10 * 60_000 });
+const orderPerAddress = windowLimit({ max: 60, windowMs: 10 * 60_000 });
+const CALL_REPEAT_MS = 30_000;
+
+// Wrong PINs / passwords: per role and address, and per role overall (guessing from many addresses).
+const loginPerAddress = failureLock({ max: 8, windowMs: 60_000, lockMs: 60_000 });
+const loginPerRole = failureLock({ max: 20, windowMs: 10 * 60_000, lockMs: 5 * 60_000 });
 
 function login(role, secretKey) {
   return wrap((req) => {
-    const rec = checkRateLimit(req.ip);
+    const key = `${role}:${req.ip}`;
+    if (loginPerRole.locked(role)) throw new HttpError(429, 'Too many wrong attempts. Logins are paused for a few minutes.');
+    if (loginPerAddress.locked(key)) throw new HttpError(429, 'Too many attempts. Try again in a minute.');
     const secret = req.body?.secret ?? '';
     if (!verifySecret(secret, getSetting(secretKey))) {
-      failLogin(req.ip, rec);
+      loginPerAddress.fail(key);
+      loginPerRole.fail(role);
       throw new HttpError(401, role === 'kitchen' ? 'Wrong PIN' : 'Wrong password');
     }
-    loginAttempts.delete(req.ip);
+    loginPerAddress.reset(key);
     const token = randomToken(24);
     db.prepare('INSERT INTO sessions(token, role, created_at) VALUES(?, ?, ?)').run(token, role, nowIso());
     return { token, role };
@@ -278,7 +330,13 @@ app.get('/api/customer/:number/visit', wrap((req) => {
 
 app.post('/api/customer/:number/orders', wrap((req) => {
   const t = customerTable(req);
+  const tableKey = `table:${t.id}`;
+  const addressKey = `ip:${req.ip}`;
+  if (orderPerTable.full(tableKey) || orderPerAddress.full(addressKey)) {
+    throw new HttpError(429, 'Too many orders in a short time. Please wait a few minutes or ask the staff.');
+  }
   const raw = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (raw.length > 50) throw new HttpError(400, 'Too many lines in one order. Please split it up.');
   // Merge duplicates (same meal + same note) and validate input shape.
   const lines = [];
   for (const it of raw) {
@@ -316,6 +374,8 @@ app.post('/api/customer/:number/orders', wrap((req) => {
     recomputeDaily(date);
     return { order_id: Number(o.lastInsertRowid) };
   });
+  orderPerTable.hit(tableKey);
+  orderPerAddress.hit(addressKey);
 
   io.to('staff').emit('order:new', { order_id: result.order_id, table_number: t.table_number });
   emitOrders(); emitTables(); emitVisit(t.id); emitMenu();
@@ -327,6 +387,8 @@ function customerCall(type) {
     const t = customerTable(req);
     const col = type === 'waiter' ? 'waiter_called_at' : 'bill_requested_at';
     if (type === 'bill' && !getOpenVisit(t.id)) throw new HttpError(400, 'There is no bill yet for this table.');
+    // Repeated taps within a short time don't raise new alerts.
+    if (t[col] && Date.now() - new Date(t[col]).getTime() < CALL_REPEAT_MS) return { ok: true };
     db.prepare(`UPDATE tables SET ${col} = ? WHERE id = ?`).run(nowIso(), t.id);
     notify(type, t.id, type === 'waiter' ? `Table ${t.table_number} is calling a waiter` : `Table ${t.table_number} requested the bill`);
     emitTables(); emitVisit(t.id);
@@ -476,7 +538,7 @@ app.post('/api/owner/menu/copy-yesterday', owner, wrap(() => {
   return { copied_from: prev, added: r.changes };
 }));
 
-app.post('/api/owner/upload', owner, wrap((req) => {
+app.post(UPLOAD_PATH, owner, express.json({ limit: '8mb' }), wrap((req) => {
   const m = /^data:image\/(png|jpe?g|webp|gif|svg\+xml);base64,(.+)$/.exec(req.body?.data || '');
   if (!m) throw new HttpError(400, 'Please upload a PNG, JPG, WEBP or GIF image');
   const ext = { png: 'png', jpg: 'jpg', jpeg: 'jpg', webp: 'webp', gif: 'gif', 'svg+xml': 'svg' }[m[1]];
@@ -786,7 +848,7 @@ app.post('/api/owner/tables/:id/regenerate', owner, wrap((req) => {
 // ---------- errors / 404 ----------
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 app.use((err, req, res, _next) => {
-  if (!(err instanceof HttpError)) console.error(err);
+  if (!(err instanceof HttpError) && !(err.status < 500)) console.error(err);
   res.status(err.status || 500).json({ error: err.status ? err.message : 'Something went wrong' });
 });
 
@@ -828,7 +890,8 @@ function dayTick() {
 export function start({ port = PORT, quiet = false } = {}) {
   timers.push(setInterval(dayTick, 30_000));
   return new Promise((resolve) => {
-    server.listen(port, () => {
+    // HOST=127.0.0.1 when a reverse proxy on the same machine is the only way in; default: all interfaces (LAN).
+    server.listen(port, process.env.HOST || undefined, () => {
       const used = server.address().port;
       if (!quiet) {
         console.log(`\n  Restaurant QR ordering is running`);

@@ -40,3 +40,18 @@ test('the server starts when run through a linked folder', async () => {
   const r = await run(path.join(link, 'server', 'server.js'), { PORT: port(), HOST: '127.0.0.1' });
   assert.equal(r.listening, true, r.output);
 });
+
+// Express already refuses these values at start (the app fails closed); this checks the message says why.
+test('TRUST_PROXY values that trust every address stop the start with a clear message', async () => {
+  for (const value of ['true', '0.0.0.0/0', '::/0', 'loopback, 0.0.0.0/0']) {
+    const r = await run(path.join(ROOT, 'server', 'server.js'), { PORT: port(), HOST: '127.0.0.1', TRUST_PROXY: value });
+    assert.equal(r.listening, false, value);
+    assert.notEqual(r.code, 0, value);
+    assert.match(r.output, /would trust every address/, value);
+  }
+});
+
+test('TRUST_PROXY=loopback is accepted', async () => {
+  const r = await run(path.join(ROOT, 'server', 'server.js'), { PORT: port(), HOST: '127.0.0.1', TRUST_PROXY: 'loopback' });
+  assert.equal(r.listening, true, r.output);
+});
