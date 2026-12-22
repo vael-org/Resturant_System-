@@ -9,7 +9,7 @@ function read(k) { try { return localStorage.getItem(k); } catch { return null; 
 // ---------- login ----------
 let pin = '';
 function renderPin() {
-  $('pin-dots').innerHTML = Array.from({ length: Math.max(4, pin.length) }, (_, i) => `<span class="${i < pin.length ? 'on' : ''}"></span>`).join('');
+  $('pin-dots').innerHTML = Array.from({ length: Math.max(6, pin.length) }, (_, i) => `<span class="${i < pin.length ? 'on' : ''}"></span>`).join('');
 }
 function showLogin() {
   state.socket?.disconnect();
@@ -106,7 +106,9 @@ function renderCompleted() {
           <span class="badge finished"><span class="dot"></span>Done in ${Math.max(1, Math.round((new Date(o.finished_at) - new Date(o.created_at)) / 60000))} min</span></div>
       </div>
       ${itemsHtml(o)}
-      <div class="k-actions"><button class="btn sm" data-status="cooking" data-id="${o.id}">${icon('undo', 15)}Reopen</button></div>
+      ${o.payment_status === 'paid'
+        ? '<div class="k-actions"><span class="badge finished">Paid</span></div>'
+        : `<div class="k-actions"><button class="btn sm" data-status="cooking" data-id="${o.id}">${icon('undo', 15)}Reopen</button></div>`}
     </div>`).join('')}</div>`;
 }
 
@@ -230,6 +232,7 @@ function start() {
   socket.on('notifications:changed', () => loadNotifications().catch(() => {}));
   socket.on('day:changed', () => loadOrders().catch(() => {}));
   socket.on('session:expired', () => { toast('Please log in again', 'error'); showLogin(); });
+  socket.on('setup:required', () => { toast('The owner must finish the first-time setup first.', 'error'); showLogin(); });
 }
 
 App.onUnauthorized = showLogin;

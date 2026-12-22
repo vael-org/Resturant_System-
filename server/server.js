@@ -11,6 +11,7 @@ import QRCode from 'qrcode';
 import {
   db, tx, nowIso, randomToken, round2, hashSecret, verifySecret,
   getSetting, setSetting, allSettings, businessDate, localHour, addDays, UPLOAD_DIR,
+  setupRequired, refreshSetupState, DEFAULT_OWNER_PASSWORD, runBackup,
 } from './db.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -21,7 +22,11 @@ const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 
-app.use(express.json({ limit: '8mb' }));
+// Only photo uploads need a large body; everything else is small JSON.
+// The upload route reads its large body itself, after the owner check, so strangers can't make the server read 8 MB.
+const UPLOAD_PATH = '/api/owner/upload';
+const smallJson = express.json({ limit: '64kb' });
+app.use((req, res, next) => (req.path === UPLOAD_PATH ? next() : smallJson(req, res, next)));
 app.use(express.static(PUBLIC_DIR, { index: false }));
 app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d' }));
 
@@ -46,51 +51,127 @@ const wrap = (fn) => (req, res, next) => {
 };
 
 // ---------- auth ----------
+// A staff session ends after this long without use; use is recorded at most once per TOUCH_MS.
+const SESSION_IDLE_MS = 30 * 86400_000;
+const SESSION_TOUCH_MS = 3600_000;
+
 function sessionRole(token) {
   if (!token) return null;
-  const row = db.prepare('SELECT role FROM sessions WHERE token = ?').get(token);
-  return row ? row.role : null;
+  const row = db.prepare('SELECT role, created_at, last_seen_at FROM sessions WHERE token = ?').get(token);
+  if (!row) return null;
+  const lastUse = new Date(row.last_seen_at || row.created_at).getTime();
+  const now = Date.now();
+  if (!(now - lastUse < SESSION_IDLE_MS)) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
+  if (now - lastUse >= SESSION_TOUCH_MS) db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token = ?').run(nowIso(), token);
+  return row.role;
+}
+
+export function purgeExpiredSessions() {
+  const cutoff = new Date(Date.now() - SESSION_IDLE_MS).toISOString();
+  db.prepare('DELETE FROM sessions WHERE COALESCE(last_seen_at, created_at) < ?').run(cutoff);
 }
 function bearer(req) {
   const h = req.get('authorization') || '';
   return h.startsWith('Bearer ') ? h.slice(7) : null;
 }
-const requireRole = (...roles) => (req, res, next) => {
+const requireRole = (roles, { duringSetup = false } = {}) => (req, res, next) => {
   const role = sessionRole(bearer(req));
   if (!role || !roles.includes(role)) return res.status(401).json({ error: 'Please log in' });
+  if (!duringSetup && setupRequired()) {
+    return res.status(403).json({ error: 'The owner must finish the first-time setup first.', code: 'setup_required' });
+  }
   req.role = role;
   next();
 };
-const staff = requireRole('kitchen', 'owner');
-const owner = requireRole('owner');
+const staff = requireRole(['kitchen', 'owner']);
+const owner = requireRole(['owner']);
+const ownerDuringSetup = requireRole(['owner'], { duringSetup: true });
 
-// Basic brute-force protection for PIN / password logins.
-const loginAttempts = new Map();
-function checkRateLimit(ip) {
-  const now = Date.now();
-  const rec = loginAttempts.get(ip) || { count: 0, until: 0, first: now };
-  if (rec.until > now) throw new HttpError(429, 'Too many attempts. Try again in a minute.');
-  if (now - rec.first > 60_000) { rec.count = 0; rec.first = now; }
-  return rec;
+const PIN_RULE = /^\d{6,8}$/;
+const PIN_RULE_TEXT = 'PIN must be 6–8 digits';
+const PASSWORD_MIN = 8;
+
+// ---------- rate limits (in memory; one server process) ----------
+// Behind a reverse proxy, TRUST_PROXY (e.g. "loopback") makes req.ip the real client address.
+// Express itself refuses these trust-everyone values at start; this check only makes the error message clear.
+// (A hop count is accepted, but must equal the number of proxies in front exactly: see deploy/README.md.)
+const trustProxy = process.env.TRUST_PROXY;
+if (trustProxy && /(^|,)\s*(true|0\.0\.0\.0\/0|::\/0)\s*(,|$)/i.test(trustProxy)) {
+  throw new Error(`TRUST_PROXY=${trustProxy} would trust every address. Use "loopback" or the proxy's own address.`);
 }
-function failLogin(ip, rec) {
-  rec.count += 1;
-  if (rec.count >= 8) { rec.until = Date.now() + 60_000; rec.count = 0; }
-  loginAttempts.set(ip, rec);
+app.set('trust proxy', !trustProxy ? false : /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy);
+
+/** Fixed-window counter: at most `max` hits per key per window. */
+function windowLimit({ max, windowMs }) {
+  const hits = new Map();
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of hits) if (now - v.start >= windowMs) hits.delete(k);
+  }, 60_000);
+  sweep.unref();
+  const current = (key) => {
+    const now = Date.now();
+    let rec = hits.get(key);
+    if (!rec || now - rec.start >= windowMs) { rec = { count: 0, start: now }; hits.set(key, rec); }
+    return rec;
+  };
+  return {
+    full: (key) => current(key).count >= max,
+    hit: (key) => { current(key).count += 1; },
+  };
 }
+
+/** Failure counter: `max` failures within the window lock the key for `lockMs`. */
+function failureLock({ max, windowMs, lockMs }) {
+  const recs = new Map();
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of recs) if (v.until <= now && now - v.first >= windowMs) recs.delete(k);
+  }, 60_000);
+  sweep.unref();
+  return {
+    locked: (key) => (recs.get(key)?.until || 0) > Date.now(),
+    fail(key) {
+      const now = Date.now();
+      let rec = recs.get(key);
+      if (!rec || now - rec.first >= windowMs) { rec = { count: 0, first: now, until: 0 }; recs.set(key, rec); }
+      rec.count += 1;
+      if (rec.count >= max) { rec.until = now + lockMs; rec.count = 0; rec.first = now; }
+    },
+    reset: (key) => recs.delete(key),
+  };
+}
+
+// Customers in one restaurant usually share one public address, so the table is the main key.
+const orderPerTable = windowLimit({ max: 10, windowMs: 10 * 60_000 });
+const orderPerAddress = windowLimit({ max: 60, windowMs: 10 * 60_000 });
+const CALL_REPEAT_MS = 30_000;
+
+// Wrong PINs / passwords: per role and address, and per role overall (guessing from many addresses).
+const loginPerAddress = failureLock({ max: 8, windowMs: 60_000, lockMs: 60_000 });
+const loginPerRole = failureLock({ max: 20, windowMs: 10 * 60_000, lockMs: 5 * 60_000 });
 
 function login(role, secretKey) {
   return wrap((req) => {
-    const rec = checkRateLimit(req.ip);
+    const key = `${role}:${req.ip}`;
+    if (loginPerRole.locked(role)) throw new HttpError(429, 'Too many wrong attempts. Logins are paused for a few minutes.');
+    if (loginPerAddress.locked(key)) throw new HttpError(429, 'Too many attempts. Try again in a minute.');
+    if (role === 'kitchen' && setupRequired()) {
+      throw new HttpError(403, 'The owner must finish the first-time setup (new password and kitchen PIN) before the kitchen can sign in.');
+    }
     const secret = req.body?.secret ?? '';
     if (!verifySecret(secret, getSetting(secretKey))) {
-      failLogin(req.ip, rec);
+      loginPerAddress.fail(key);
+      loginPerRole.fail(role);
       throw new HttpError(401, role === 'kitchen' ? 'Wrong PIN' : 'Wrong password');
     }
-    loginAttempts.delete(req.ip);
+    loginPerAddress.reset(key);
     const token = randomToken(24);
-    db.prepare('INSERT INTO sessions(token, role, created_at) VALUES(?, ?, ?)').run(token, role, nowIso());
-    return { token, role };
+    db.prepare('INSERT INTO sessions(token, role, created_at, last_seen_at) VALUES(?, ?, ?, ?)').run(token, role, nowIso(), nowIso());
+    return role === 'owner' ? { token, role, setup_required: setupRequired() } : { token, role };
   });
 }
 app.post('/api/auth/kitchen', login('kitchen', 'kitchen_pin'));
@@ -99,18 +180,43 @@ app.post('/api/auth/logout', wrap((req) => {
   db.prepare('DELETE FROM sessions WHERE token = ?').run(bearer(req) || '');
   return { ok: true };
 }));
-app.get('/api/auth/me', wrap((req) => ({ role: sessionRole(bearer(req)) })));
+app.get('/api/auth/me', wrap((req) => {
+  const role = sessionRole(bearer(req));
+  return role === 'owner' ? { role, setup_required: setupRequired() } : { role };
+}));
+
+// First-run setup: replaces the default owner password and kitchen PIN in one step.
+app.post('/api/owner/setup', ownerDuringSetup, wrap((req) => {
+  if (!setupRequired()) throw new HttpError(409, 'Setup is already done. Change the password or PIN in Settings.');
+  const password = String(req.body?.password ?? '');
+  const pin = String(req.body?.pin ?? '');
+  if (password.length < PASSWORD_MIN) throw new HttpError(400, `Password must be at least ${PASSWORD_MIN} characters`);
+  if (password === DEFAULT_OWNER_PASSWORD) throw new HttpError(400, 'Choose a password other than the default');
+  if (!PIN_RULE.test(pin)) throw new HttpError(400, PIN_RULE_TEXT);
+  setSetting('owner_password', hashSecret(password));
+  setSetting('kitchen_pin', hashSecret(pin));
+  refreshSetupState();
+  db.prepare("DELETE FROM sessions WHERE NOT (role = 'owner' AND token = ?)").run(bearer(req));
+  io.to('kitchen').emit('session:expired');
+  return { ok: true };
+}));
 
 // ---------- domain helpers ----------
 const getTableById = (id) => db.prepare('SELECT * FROM tables WHERE id = ?').get(id);
 const getOpenVisit = (tableId) =>
   db.prepare("SELECT * FROM visits WHERE table_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1").get(tableId);
 
+/** Constant-time token comparison that never throws (byte lengths can differ from string lengths). */
+function sameToken(given, expected) {
+  const a = Buffer.from(String(given ?? ''));
+  const b = Buffer.from(String(expected ?? ''));
+  return a.length === b.length && b.length > 0 && crypto.timingSafeEqual(a, b);
+}
+
 function customerTable(req) {
   const t = db.prepare('SELECT * FROM tables WHERE table_number = ? AND active = 1').get(Number(req.params.number));
   const given = String(req.query.t || req.body?.t || '');
-  if (!t || given.length !== t.token.length ||
-      !crypto.timingSafeEqual(Buffer.from(given), Buffer.from(t.token))) {
+  if (!t || !sameToken(given, t.token)) {
     throw new HttpError(403, 'This QR code is not valid. Please scan the code on your table again.');
   }
   return t;
@@ -278,7 +384,13 @@ app.get('/api/customer/:number/visit', wrap((req) => {
 
 app.post('/api/customer/:number/orders', wrap((req) => {
   const t = customerTable(req);
+  const tableKey = `table:${t.id}`;
+  const addressKey = `ip:${req.ip}`;
+  if (orderPerTable.full(tableKey) || orderPerAddress.full(addressKey)) {
+    throw new HttpError(429, 'Too many orders in a short time. Please wait a few minutes or ask the staff.');
+  }
   const raw = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (raw.length > 50) throw new HttpError(400, 'Too many lines in one order. Please split it up.');
   // Merge duplicates (same meal + same note) and validate input shape.
   const lines = [];
   for (const it of raw) {
@@ -316,6 +428,8 @@ app.post('/api/customer/:number/orders', wrap((req) => {
     recomputeDaily(date);
     return { order_id: Number(o.lastInsertRowid) };
   });
+  orderPerTable.hit(tableKey);
+  orderPerAddress.hit(addressKey);
 
   io.to('staff').emit('order:new', { order_id: result.order_id, table_number: t.table_number });
   emitOrders(); emitTables(); emitVisit(t.id); emitMenu();
@@ -327,6 +441,8 @@ function customerCall(type) {
     const t = customerTable(req);
     const col = type === 'waiter' ? 'waiter_called_at' : 'bill_requested_at';
     if (type === 'bill' && !getOpenVisit(t.id)) throw new HttpError(400, 'There is no bill yet for this table.');
+    // Repeated taps within a short time don't raise new alerts.
+    if (t[col] && Date.now() - new Date(t[col]).getTime() < CALL_REPEAT_MS) return { ok: true };
     db.prepare(`UPDATE tables SET ${col} = ? WHERE id = ?`).run(nowIso(), t.id);
     notify(type, t.id, type === 'waiter' ? `Table ${t.table_number} is calling a waiter` : `Table ${t.table_number} requested the bill`);
     emitTables(); emitVisit(t.id);
@@ -341,13 +457,16 @@ app.get('/api/staff/orders', staff, wrap((req) => {
   if (req.query.scope === 'completed') {
     return ordersWithItems("o.status = 'finished' AND o.business_date = ?", [businessDate()]).reverse();
   }
-  return ordersWithItems("o.status IN ('pending', 'cooking')", []);
+  return ordersWithItems("o.status IN ('pending', 'cooking') AND o.payment_status = 'unpaid'", []);
 }));
+
+const PAID_LOCKED = 'This order is paid and closed. It can no longer be changed.';
 
 app.post('/api/staff/orders/:id/status', staff, wrap((req) => {
   const { status } = req.body || {};
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(Number(req.params.id));
   if (!o) throw new HttpError(404, 'Order not found');
+  if (o.payment_status === 'paid') throw new HttpError(409, PAID_LOCKED);
   const allowed = { pending: ['cooking'], cooking: ['finished', 'pending'], finished: ['cooking'] };
   if (!allowed[o.status]?.includes(status)) throw new HttpError(409, `Cannot change order from ${o.status} to ${status}`);
   const col = status === 'cooking' ? ', started_at = COALESCE(started_at, ?), finished_at = NULL' : status === 'finished' ? ', finished_at = ?' : ', started_at = NULL, finished_at = ?';
@@ -452,6 +571,7 @@ app.delete('/api/owner/meals/:id', owner, wrap((req) => {
 app.post('/api/owner/meals/:id/available', owner, wrap((req) => {
   const id = Number(req.params.id);
   const today = businessDate();
+  if (!db.prepare('SELECT id FROM meals WHERE id = ? AND deleted = 0').get(id)) throw new HttpError(404, 'Meal not found');
   if (req.body?.available) {
     db.prepare('INSERT OR IGNORE INTO menu_days VALUES(?, ?)').run(today, id);
   } else {
@@ -473,10 +593,11 @@ app.post('/api/owner/menu/copy-yesterday', owner, wrap(() => {
   return { copied_from: prev, added: r.changes };
 }));
 
-app.post('/api/owner/upload', owner, wrap((req) => {
-  const m = /^data:image\/(png|jpe?g|webp|gif|svg\+xml);base64,(.+)$/.exec(req.body?.data || '');
+app.post(UPLOAD_PATH, owner, express.json({ limit: '8mb' }), wrap((req) => {
+  // No SVG: it can carry script and is served from this site.
+  const m = /^data:image\/(png|jpe?g|webp|gif);base64,(.+)$/.exec(req.body?.data || '');
   if (!m) throw new HttpError(400, 'Please upload a PNG, JPG, WEBP or GIF image');
-  const ext = { png: 'png', jpg: 'jpg', jpeg: 'jpg', webp: 'webp', gif: 'gif', 'svg+xml': 'svg' }[m[1]];
+  const ext = { png: 'png', jpg: 'jpg', jpeg: 'jpg', webp: 'webp', gif: 'gif' }[m[1]];
   const buf = Buffer.from(m[2], 'base64');
   if (buf.length > 5 * 1024 * 1024) throw new HttpError(400, 'Image too large (max 5 MB)');
   const name = `${Date.now()}-${randomToken(4)}.${ext}`;
@@ -524,6 +645,7 @@ app.post('/api/owner/orders/:id/cancel', owner, wrap((req) => {
   if (!reason) throw new HttpError(400, 'Please give a reason');
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(Number(req.params.id));
   if (!o) throw new HttpError(404, 'Order not found');
+  if (o.payment_status === 'paid') throw new HttpError(409, PAID_LOCKED);
   if (o.status !== 'pending') throw new HttpError(409, 'Only orders that have not started cooking can be cancelled');
   db.prepare("UPDATE orders SET status = 'cancelled', cancel_reason = ? WHERE id = ?").run(reason, o.id);
   recomputeDaily(o.business_date);
@@ -534,9 +656,10 @@ app.post('/api/owner/orders/:id/cancel', owner, wrap((req) => {
 app.post('/api/owner/order-items/:id/cancel', owner, wrap((req) => {
   const reason = String(req.body?.reason || '').trim();
   if (!reason) throw new HttpError(400, 'Please give a reason');
-  const it = db.prepare('SELECT oi.*, o.status AS order_status, o.table_id, o.business_date FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE oi.id = ?')
+  const it = db.prepare('SELECT oi.*, o.status AS order_status, o.payment_status, o.table_id, o.business_date FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE oi.id = ?')
     .get(Number(req.params.id));
   if (!it) throw new HttpError(404, 'Item not found');
+  if (it.payment_status === 'paid') throw new HttpError(409, PAID_LOCKED);
   if (it.order_status !== 'pending') throw new HttpError(409, 'Only items that have not started cooking can be cancelled');
   tx(() => {
     db.prepare('UPDATE order_items SET cancelled = 1, cancel_reason = ? WHERE id = ?').run(reason, it.id);
@@ -563,12 +686,16 @@ app.post('/api/owner/tables/:id/clear-requests', owner, wrap((req) => {
 }));
 
 // ---------- owner: history & reports ----------
+const MAX_RANGE_DAYS = 366;
 function rangeParams(q) {
   const today = businessDate();
   const re = /^\d{4}-\d{2}-\d{2}$/;
   const from = re.test(q.from || '') ? q.from : addDays(today, -6);
   const to = re.test(q.to || '') ? q.to : today;
-  return { from: from <= to ? from : to, to: from <= to ? to : from, table: Number(q.table) || null };
+  const r = { from: from <= to ? from : to, to: from <= to ? to : from, table: Number(q.table) || null };
+  const days = (new Date(r.to + 'T12:00:00Z') - new Date(r.from + 'T12:00:00Z')) / 86400_000;
+  if (!(days <= MAX_RANGE_DAYS - 1)) throw new HttpError(400, `Please choose at most ${MAX_RANGE_DAYS} days`);
+  return r;
 }
 
 function historyOrders({ from, to, table }) {
@@ -667,7 +794,12 @@ app.get('/api/owner/export.csv', owner, (req, res, next) => {
   try {
     const r = rangeParams(req.query);
     const orders = historyOrders(r);
-    const esc = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const esc = (v) => {
+      let s = String(v ?? '');
+      // Text that starts like a formula would run in Excel; a leading apostrophe keeps it as text.
+      if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
     const tz = getSetting('timezone');
     const time = (iso) => new Date(iso).toLocaleString('en-GB', { timeZone: tz });
     const rows = [['Date', 'Order ID', 'Table', 'Order time', 'Order status', 'Payment status', 'Payment method', 'Item', 'Quantity', 'Unit price', 'Line total', 'Note', 'Item cancelled', 'Cancel reason']];
@@ -712,16 +844,20 @@ app.put('/api/owner/settings', owner, wrap((req) => {
 app.post('/api/owner/password', owner, wrap((req) => {
   const { current, next: nextPw } = req.body || {};
   if (!verifySecret(current || '', getSetting('owner_password'))) throw new HttpError(400, 'Current password is wrong');
-  if (!nextPw || String(nextPw).length < 6) throw new HttpError(400, 'New password must be at least 6 characters');
+  if (!nextPw || String(nextPw).length < PASSWORD_MIN) throw new HttpError(400, `New password must be at least ${PASSWORD_MIN} characters`);
+  // The default would put the app back into first-time setup, which anyone knowing the default could then run.
+  if (String(nextPw) === DEFAULT_OWNER_PASSWORD) throw new HttpError(400, 'Choose a password other than the default');
   setSetting('owner_password', hashSecret(nextPw));
+  refreshSetupState();
   db.prepare("DELETE FROM sessions WHERE role = 'owner' AND token != ?").run(bearer(req));
   return { ok: true };
 }));
 
 app.post('/api/owner/kitchen-pin', owner, wrap((req) => {
   const pin = String(req.body?.pin || '');
-  if (!/^\d{4,8}$/.test(pin)) throw new HttpError(400, 'PIN must be 4–8 digits');
+  if (!PIN_RULE.test(pin)) throw new HttpError(400, PIN_RULE_TEXT);
   setSetting('kitchen_pin', hashSecret(pin));
+  refreshSetupState();
   db.prepare("DELETE FROM sessions WHERE role = 'kitchen'").run();
   io.to('kitchen').emit('session:expired');
   return { ok: true };
@@ -776,7 +912,7 @@ app.post('/api/owner/tables/:id/regenerate', owner, wrap((req) => {
 // ---------- errors / 404 ----------
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
 app.use((err, req, res, _next) => {
-  if (!(err instanceof HttpError)) console.error(err);
+  if (!(err instanceof HttpError) && !(err.status < 500)) console.error(err);
   res.status(err.status || 500).json({ error: err.status ? err.message : 'Something went wrong' });
 });
 
@@ -785,7 +921,7 @@ io.on('connection', (socket) => {
   const { role: wanted, token, table, tableToken } = socket.handshake.auth || {};
   if (wanted === 'customer') {
     const t = db.prepare('SELECT * FROM tables WHERE table_number = ? AND active = 1').get(Number(table));
-    if (!t || t.token !== tableToken) { socket.emit('token:revoked'); return socket.disconnect(true); }
+    if (!t || !sameToken(tableToken, t.token)) { socket.emit('token:revoked'); return socket.disconnect(true); }
     socket.join(`table:${t.id}`);
     presence.set(t.id, (presence.get(t.id) || 0) + 1);
     emitTables();
@@ -797,26 +933,67 @@ io.on('connection', (socket) => {
     socket.emit('session:expired');
     return socket.disconnect(true);
   }
+  // Same rule as the HTTP routes: no live staff data until the default secrets are replaced.
+  if (setupRequired()) {
+    socket.emit('setup:required');
+    return socket.disconnect(true);
+  }
   socket.join('staff');
   socket.join(role);
 });
 
 // Notify clients when the business day rolls over so "today" views refresh.
 let lastDate = businessDate();
-setInterval(() => {
-  const d = businessDate();
+const timers = [];
+function backupQuietly(date) {
+  try { runBackup(date); } catch (err) { console.error('Backup failed:', err); }
+}
+export function dayTick(now = new Date()) {
+  const d = businessDate(now);
   if (d !== lastDate) {
+    backupQuietly(lastDate); // the day that just ended
     lastDate = d;
     recomputeDaily(d);
     io.emit('day:changed');
     io.emit('menu:changed');
   }
-}, 30_000);
+}
 
-server.listen(PORT, () => {
-  console.log(`\n  Restaurant QR ordering is running`);
-  console.log(`  Local:    http://localhost:${PORT}`);
-  console.log(`  Network:  ${detectedBaseUrl()}   (use this on phones / tablets on the same Wi-Fi)`);
-  console.log(`  Kitchen:  ${baseUrl()}/kitchen   (default PIN 1234)`);
-  console.log(`  Owner:    ${baseUrl()}/owner     (default password admin123)\n`);
-});
+/** Starts listening. Returns the port actually used (port 0 picks a free one, for tests). */
+export function start({ port = PORT, quiet = false } = {}) {
+  timers.push(setInterval(() => dayTick(), 30_000));
+  purgeExpiredSessions();
+  timers.push(setInterval(purgeExpiredSessions, 3600_000));
+  return new Promise((resolve) => {
+    // HOST=127.0.0.1 when a reverse proxy on the same machine is the only way in; default: all interfaces (LAN).
+    server.listen(port, process.env.HOST || undefined, () => {
+      const used = server.address().port;
+      if (!quiet) {
+        console.log(`\n  Restaurant QR ordering is running`);
+        console.log(`  Local:    http://localhost:${used}`);
+        if (process.env.HOST) console.log(`  Listening on ${process.env.HOST} only (behind a reverse proxy: use the public address)`);
+        else console.log(`  Network:  ${detectedBaseUrl()}   (use this on phones / tablets on the same Wi-Fi)`);
+        console.log(`  Kitchen:  ${baseUrl()}/kitchen`);
+        console.log(`  Owner:    ${baseUrl()}/owner`);
+        if (setupRequired()) console.log('  First sign-in: open the owner page, sign in with the default password from the README and set a new password and kitchen PIN.');
+        console.log('');
+      }
+      resolve(used);
+    });
+  });
+}
+
+export function stop() {
+  for (const t of timers.splice(0)) clearInterval(t);
+  io.close();
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
+// Start when run as `node server/server.js` (not when imported by tests). Real paths, so a symlinked
+// install folder or a different drive-letter case still counts as "run directly".
+function isEntryFile() {
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch { return false; }
+}
+if (isEntryFile()) start();

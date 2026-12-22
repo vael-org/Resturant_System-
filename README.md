@@ -5,8 +5,8 @@ A real-time QR ordering system for a small restaurant (7 tables to start, more c
 | Screen | URL | Device | Login |
 |---|---|---|---|
 | Customer menu | `/table/<n>?t=<token>` (from the table QR code) | Phone | none |
-| Kitchen display | `/kitchen` | Tablet | PIN (default **1234**) |
-| Owner dashboard | `/owner` | Phone / desktop | Password (default **admin123**) |
+| Kitchen display | `/kitchen` | Tablet | PIN (6–8 digits, set by the owner) |
+| Owner dashboard | `/owner` | Phone / desktop | Password (set at first sign-in) |
 | Printable QR sheet | `/owner/qr-print` | Desktop + printer | Owner login |
 
 All screens update live over WebSockets (Socket.IO). You never need to refresh.
@@ -28,20 +28,30 @@ The console prints something like:
 ```
 Local:    http://localhost:3000
 Network:  http://192.168.1.20:3000   (use this on phones / tablets on the same Wi-Fi)
-Kitchen:  http://192.168.1.20:3000/kitchen   (default PIN 1234)
-Owner:    http://192.168.1.20:3000/owner     (default password admin123)
+Kitchen:  http://192.168.1.20:3000/kitchen
+Owner:    http://192.168.1.20:3000/owner
 ```
 
 * Phones and tablets must be on the **same Wi-Fi** as the computer running the server, and must use the **Network** address, not `localhost`.
 * Change the port with `PORT=8080 npm start`.
 * `npm run dev` restarts the server automatically when you edit code.
-* `npm run reset` deletes the database. It is re-seeded with 7 tables and 31 sample meals on the next start. **This erases all orders.**
-* Data is stored in `data/restaurant.db`, and uploaded photos in `data/uploads/`. Back up the `data/` folder to keep your history.
+* `npm run reset` deletes the whole `data/` folder: the database, uploaded photos **and the backups in `data/backups/`**. It is re-seeded with 7 tables and 31 sample meals on the next start. **This erases all orders.** Copy `data/backups/` elsewhere first if you may need it. (It always deletes `./data`, even when `DATA_DIR` points elsewhere.)
+* Data is stored in `data/restaurant.db`, and uploaded photos in `data/uploads/`. Every business day ends with a backup in `data/backups/` (the newest 14 are kept); `npm run backup` makes one now. Copy `data/backups/` and `data/uploads/` somewhere else regularly.
+* `npm test` runs the automated tests (each test uses its own temporary database).
+* To run it **on the internet**, follow [deploy/README.md](deploy/README.md) (HTTPS, service, backups, updates).
 
-**Change the default PIN and password right away** in Owner → Settings → Security.
+**First sign-in:** the owner password starts as `admin123` and the kitchen PIN as `1234`. These defaults are public, so the owner page asks for a new password (at least 8 characters) and a new kitchen PIN (6–8 digits) at the first sign-in. Nothing else works, and the kitchen can't sign in, until that's done.
+
+### Settings from the environment
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | `3000` | port to listen on |
+| `HOST` | all interfaces | set `127.0.0.1` when a reverse proxy on the same machine is the only way in |
+| `TRUST_PROXY` | off | set `loopback` (or the proxy's address) behind a reverse proxy, so limits see the visitor's real address |
+| `DATA_DIR` | `./data` | database, uploads and backups |
 
 ### First-time checklist
-1. Start the server and open `/owner` on your phone.
+1. Start the server, open `/owner` on your phone, sign in with the default password and set your own password and kitchen PIN.
 2. Settings: set the restaurant name, logo, currency, opening hours, and service charge or tax if you use them.
 3. Settings → Tables & QR codes → **Print all**, then put the codes on the tables (see section 2).
 4. Open `/kitchen` on the kitchen tablet, log in with the PIN, and tap **Enable sound**.
@@ -115,7 +125,10 @@ Each table's QR link contains a secret token (`/table/3?t=8f2c…`). A customer 
 ```
 server/
   server.js      Express API, auth, Socket.IO events, billing / history / reports
-  db.js          SQLite schema, settings, business-day logic, seed data
+  db.js          SQLite schema and migrations, settings, business-day logic, backups, seed data
+  backup.js      `npm run backup`
+test/            Automated tests (node --test)
+deploy/          Running it online: service, Caddy, backups, updates
 public/
   customer.html  js/customer.js   Customer menu, cart, order status (EN/TH)
   kitchen.html   js/kitchen.js    Kitchen display
@@ -141,6 +154,11 @@ data/            Created at runtime: restaurant.db + uploads/
 
 ### Security notes
 * Kitchen and owner APIs require a session token issued after PIN or password login. The kitchen role cannot use owner endpoints. Customers only have access to the table endpoints, and only with a valid table token.
-* Passwords and PINs are stored as salted scrypt hashes. Logins are rate-limited.
+* Passwords and PINs are stored as salted scrypt hashes. The default password and PIN must be replaced at the first sign-in.
+* Staff sessions end after 30 days without use.
 * Changing the owner password logs out other owner sessions. Changing the kitchen PIN logs out the kitchen.
-* The app runs over plain HTTP on your local network. If you expose it to the internet, put it behind HTTPS (for example Caddy, nginx or Cloudflare Tunnel) and set the public address in Settings.
+* Wrong PINs and passwords are limited per role and address (8 per minute), and per role overall (20 in 10 minutes pause that role's sign-ins for 5 minutes; screens already signed in keep working).
+* Orders are limited to 10 per table and 60 per address in 10 minutes; repeated waiter or bill calls within 30 seconds raise one alert.
+* A paid order is closed: the kitchen can't reopen it and it can't be cancelled.
+* CSV exports neutralise text that starts like a spreadsheet formula. Photo uploads accept PNG, JPG, WEBP and GIF.
+* The app runs over plain HTTP on your local network. If you expose it to the internet, put it behind HTTPS (see [deploy/README.md](deploy/README.md)) and set the public address in Settings.

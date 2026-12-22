@@ -24,6 +24,21 @@
     </div>
   </div>
 
+  <div id="setup" class="login-wrap hidden">
+    <div class="card login-card">
+      <div class="login-mark"><i data-icon="settings" data-size="22"></i></div>
+      <h1>First-time setup</h1>
+      <p class="sub">Replace the default password and kitchen PIN before you start. The defaults are public.</p>
+      <form id="setup-form" class="stack">
+        <label class="field"><span>New owner password</span><input type="password" name="password" id="setup-pw" autocomplete="new-password" minlength="8" required placeholder="At least 8 characters"></label>
+        <label class="field"><span>Repeat the password</span><input type="password" name="password2" autocomplete="new-password" minlength="8" required></label>
+        <label class="field"><span>New kitchen PIN</span><input type="password" name="pin" inputmode="numeric" pattern="\d{6,8}" maxlength="8" autocomplete="off" required placeholder="6–8 digits"></label>
+        <button class="btn dark lg block" type="submit">Save and continue</button>
+        <button class="btn ghost block" type="button" id="setup-signout">Sign out</button>
+      </form>
+    </div>
+  </div>
+
   <div id="screen" class="hidden">
     <aside class="o-side">
       <div class="o-brand"><span class="mk brand-mark"></span><span class="nm brand-name"></span></div>

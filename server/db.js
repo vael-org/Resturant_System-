@@ -6,14 +6,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const DATA_DIR = path.join(ROOT, 'data');
+export const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT, 'data');
 export const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 export const db = new DatabaseSync(path.join(DATA_DIR, 'restaurant.db'));
 db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
 
-db.exec(`
+// ---------- schema migrations ----------
+// Each entry runs once, in order; PRAGMA user_version records how many have run.
+// Never edit an entry that has shipped: add a new one at the end.
+const MIGRATIONS = [
+  // 1: the original schema. Databases created before versioning already have it; IF NOT EXISTS makes this safe.
+  `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 
 CREATE TABLE IF NOT EXISTS tables (
@@ -111,7 +116,32 @@ CREATE INDEX IF NOT EXISTS idx_orders_date ON orders(business_date);
 CREATE INDEX IF NOT EXISTS idx_orders_visit ON orders(visit_id);
 CREATE INDEX IF NOT EXISTS idx_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_visits_paid ON visits(paid_business_date);
-`);
+`,
+  // 2: staff sessions expire after a period without use.
+  'ALTER TABLE sessions ADD COLUMN last_seen_at TEXT',
+];
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+/** Applies the migrations this database hasn't had yet. Returns how many ran. */
+export function migrate() {
+  const current = db.prepare('PRAGMA user_version').get().user_version;
+  if (current > SCHEMA_VERSION) {
+    throw new Error(`Database schema version ${current} is newer than this app (${SCHEMA_VERSION}). Update the app.`);
+  }
+  for (let v = current; v < SCHEMA_VERSION; v++) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(MIGRATIONS[v]);
+      db.exec(`PRAGMA user_version = ${v + 1}`);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+  return SCHEMA_VERSION - current;
+}
+migrate();
 
 // ---------- helpers ----------
 export const nowIso = () => new Date().toISOString();
@@ -200,11 +230,47 @@ export function addDays(ymd, n) {
   return d.toISOString().slice(0, 10);
 }
 
+// ---------- first-run setup ----------
+// A fresh install starts with these; the owner must replace both before the app can be used.
+export const DEFAULT_OWNER_PASSWORD = 'admin123';
+export const DEFAULT_KITCHEN_PIN = '1234';
+let setupPending = null;
+
+/** Recomputes whether either secret is still the default (scrypt is slow, so the answer is cached). */
+export function refreshSetupState() {
+  setupPending = verifySecret(DEFAULT_OWNER_PASSWORD, getSetting('owner_password'))
+    || verifySecret(DEFAULT_KITCHEN_PIN, getSetting('kitchen_pin'));
+  return setupPending;
+}
+export function setupRequired() {
+  return setupPending ?? refreshSetupState();
+}
+
+// ---------- backups ----------
+// A full, consistent copy of the database (VACUUM INTO works while the app is running).
+// Uploaded photos live in UPLOAD_DIR and are copied by the offsite backup, not here.
+export const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+const BACKUPS_KEPT = 14;
+
+/** Writes data/backups/restaurant-<date>.db (replacing one from the same day) and keeps the newest 14. */
+export function runBackup(date = businessDate()) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error(`Invalid backup date: ${date}`);
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const file = path.join(BACKUP_DIR, `restaurant-${date}.db`);
+  const tmp = `${file}.tmp`;
+  fs.rmSync(tmp, { force: true });
+  db.prepare('VACUUM INTO ?').run(tmp);
+  fs.renameSync(tmp, file);
+  const old = fs.readdirSync(BACKUP_DIR).filter((f) => /^restaurant-\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort().slice(0, -BACKUPS_KEPT);
+  for (const f of old) fs.rmSync(path.join(BACKUP_DIR, f), { force: true });
+  return file;
+}
+
 // ---------- seed ----------
 function seed() {
   const hasTables = db.prepare('SELECT COUNT(*) AS c FROM tables').get().c;
-  if (!getStmt.get('owner_password')) setSetting('owner_password', hashSecret('admin123'));
-  if (!getStmt.get('kitchen_pin')) setSetting('kitchen_pin', hashSecret('1234'));
+  if (!getStmt.get('owner_password')) setSetting('owner_password', hashSecret(DEFAULT_OWNER_PASSWORD));
+  if (!getStmt.get('kitchen_pin')) setSetting('kitchen_pin', hashSecret(DEFAULT_KITCHEN_PIN));
   if (hasTables) return;
 
   const insTable = db.prepare('INSERT INTO tables(table_number, token) VALUES(?, ?)');
